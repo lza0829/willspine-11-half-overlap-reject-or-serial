@@ -13,6 +13,8 @@ export function formatResult(data) {
   if (data.结果 != null) lines.push(`结果：${data.结果}`);
   if (data.说明 != null) lines.push(`说明：${data.说明}`);
   if (data.原因 != null) lines.push(`原因：${data.原因}`);
+  if (data.听法 != null) lines.push(`听法：${data.听法}`);
+  if (data.目标 != null) lines.push(`目标：${data.目标}`);
 
   if (data.旧会话 != null) lines.push(`旧会话：${data.旧会话}`);
   if (data.新会话 && typeof data.新会话 === "object") {
@@ -50,6 +52,11 @@ export function formatResult(data) {
     lines.push(`收条：${r.id} · ${r.code} · ${r.detail || ""}`);
     skip.add("收条");
   }
+  if (data.半投 && typeof data.半投 === "object") {
+    const h = data.半投;
+    lines.push(`半投：${h.id} · ${h.target} · ${h.state}`);
+    skip.add("半投");
+  }
 
   if (data.id != null && data.client_id != null) {
     lines.push(`会话 ${data.id} · ${data.client_id} · ${data.state}`);
@@ -61,7 +68,7 @@ export function formatResult(data) {
     lines.push(`投影 ${data.id} · ${data.kind} · ${data.projection}`);
   } else if (data.id != null && data.ttl_sec != null) {
     lines.push(
-      `规钉已存 · TTL ${data.ttl_sec}秒 · 自动投递 ${data.auto_fire} · 重连作废 ${data.void_on_reconnect} · 冻结 ${data.freeze}`
+      `规钉已存 · TTL ${data.ttl_sec}秒 · 自动投递 ${data.auto_fire} · 重连作废 ${data.void_on_reconnect} · 冻结 ${data.freeze} · 半投占用 ${data.half_occupy_listen || "未选"}`
     );
   }
 

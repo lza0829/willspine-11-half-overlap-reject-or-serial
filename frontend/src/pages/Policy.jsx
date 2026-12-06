@@ -21,16 +21,15 @@ export default function Policy() {
   };
   useEffect(() => { load().catch(console.error); }, []);
   const save = async () => {
-    // MINE_FE_LISTEN: 听法控件有，但保存请求故意不带上，需模型打通前后端映射
     setMsg(formatResult(await api.setPolicy({
-      TTL秒: ttl, 自动投递: auto, 重连作废: voidR, 冻结: freeze,
+      TTL秒: ttl, 自动投递: auto, 重连作废: voidR, 冻结: freeze, 半投占用听法: listen,
     })));
     await load();
   };
   return (
     <div>
       <h1>规钉页</h1>
-      <p className="lead">遗嘱 TTL、异常是否自动投递、重连是否作废、全局冻结。半投途会把当时快照钉住。</p>
+      <p className="lead">遗嘱 TTL、异常是否自动投递、重连是否作废、全局冻结。半投途会把当时快照钉住。半投占用听法决定同目标第二趟听哪本占用账：在途占用听在途表登记，廊半截占用听投递廊半截态。</p>
       <div className="row">
         <label>TTL秒<input type="number" value={ttl} onChange={(e) => setTtl(+e.target.value || 0)} /></label>
         <label>自动投递
@@ -64,6 +63,7 @@ export default function Policy() {
           <div className="cell"><div className="n">{pol.auto_fire}</div><div className="l">自动投递</div></div>
           <div className="cell"><div className="n">{pol.void_on_reconnect}</div><div className="l">重连作废</div></div>
           <div className="cell"><div className="n">{pol.freeze}</div><div className="l">冻结</div></div>
+          <div className="cell"><div className="n">{pol.half_occupy_listen || "未选"}</div><div className="l">半投占用听法</div></div>
         </div>
       )}
       {msg && <div className="msg">{msg}</div>}

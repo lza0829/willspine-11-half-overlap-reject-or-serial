@@ -92,6 +92,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           target TEXT NOT NULL,
           state TEXT NOT NULL,
           policy_snap TEXT NOT NULL DEFAULT '',
+          prev_state TEXT NOT NULL DEFAULT '',
+          occ_ledger TEXT NOT NULL DEFAULT '',
           at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS events (
@@ -110,3 +112,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # 旧库迁移：inflight 补「起手前廊态」与「占用账归属」两列，幂等。
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(inflight)").fetchall()}
+    if "prev_state" not in cols:
+        conn.execute("ALTER TABLE inflight ADD COLUMN prev_state TEXT NOT NULL DEFAULT ''")
+    if "occ_ledger" not in cols:
+        conn.execute("ALTER TABLE inflight ADD COLUMN occ_ledger TEXT NOT NULL DEFAULT ''")

@@ -2,6 +2,9 @@ from __future__ import annotations
 from app.db import db
 from app.services.common import now, row, rows
 
+# 半投占用听法的两档合法取值：在途表按目标登记的占用 / 投递廊标成半截后的占用
+HALF_LISTENS = ("在途占用", "廊半截占用")
+
 
 def overview(device_id: int = 1) -> dict:
     with db() as conn:
@@ -300,6 +303,9 @@ def get_policy() -> dict:
 def set_policy(**kwargs) -> dict:
     allowed = {"ttl_sec", "auto_fire", "void_on_reconnect", "freeze", "half_occupy_listen", "reflush_id_listen", "void_scope_listen", "topic_replay_listen", "pend_gate_listen"}
     fields = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    # 半投占用听法只认两档或空（未选），其余取值不落库，防止听法被写成不可读的串
+    if "half_occupy_listen" in fields and fields["half_occupy_listen"] not in ("", *HALF_LISTENS):
+        fields.pop("half_occupy_listen")
     if not fields:
         return get_policy()
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -329,8 +335,27 @@ def list_inflight(device_id: int | None = None) -> list[dict]:
         )
 
 
-def half_start(session_id: int, kind: str = "投递") -> dict:
-    # MINE_HALF_NOTE: 默认不查占用听法；同目标可叠多趟在途，且不改投递廊半截态对齐
+def _delivery_of_target(conn, target: str):
+    """目标串为 delivery:<id> 时取出投递行；否则返回 (None, None)。目标不存在返回 (did, None)。"""
+    if target and target.startswith("delivery:"):
+        try:
+            did = int(target.split(":", 1)[1])
+        except ValueError:
+            return None, None
+        d = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone())
+        return (did, d) if d else (did, None)
+    return None, None
+
+
+def half_start(session_id: int, kind: str = "投递", target: str | None = None) -> dict:
+    """半投起手。
+
+    占用听法决定同目标第二趟是否放行（两套占用账各算各的，只听选定那本）：
+    - 在途占用：听在途表按目标登记的占用（occ_ledger<>'廊' 的进行中行）；
+    - 廊半截占用：听投递廊把该行标成半投后的占用；
+    - 未选听法：沿用旧行为，不做占用检查，只落在途行（与种子埋雷同构）。
+    起手只往选定听法那本账上登记：在途占用不动投递廊，廊半截占用才把投递行标成半投。
+    """
     with db() as conn:
         pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
         if pol.get("freeze") == "是":
@@ -338,29 +363,110 @@ def half_start(session_id: int, kind: str = "投递") -> dict:
         sess = row(conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone())
         if not sess:
             return {"结果": "无会话"}
-        snap = f"ttl={pol['ttl_sec']};auto={pol['auto_fire']};void={pol['void_on_reconnect']}"
-        pending = row(
+        listen = pol.get("half_occupy_listen") or ""
+        target = (target or "").strip()
+        did = None
+        delivery = None
+        if target:
+            did, delivery = _delivery_of_target(conn, target)
+        else:
+            pending = row(
+                conn.execute(
+                    "SELECT * FROM deliveries WHERE session_id=? AND state='待投' ORDER BY id LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            )
+            if pending:
+                did, delivery, target = pending["id"], pending, f"delivery:{pending['id']}"
+            else:
+                target = f"session:{session_id}"
+        # 已收口/已作废的目标禁止再冲，成功身份不能靠重冲终态行造假
+        if delivery and delivery["state"] in ("已投", "作废"):
             conn.execute(
-                "SELECT * FROM deliveries WHERE session_id=? AND state='待投' ORDER BY id LIMIT 1",
-                (session_id,),
-            ).fetchone()
-        )
-        target = f"delivery:{pending['id']}" if pending else f"session:{session_id}"
-        if pending:
-            conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("半投", pending["id"]))
+                "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                (sess["device_id"], "半投拒", f"目标{target}已终态:{delivery['state']}", now()),
+            )
+            return {
+                "结果": "目标已终态",
+                "说明": f"目标{target}已是{delivery['state']}，不得再半投",
+                "目标": target,
+            }
+        # 占用检查：只读选定听法那本账
+        if listen == "在途占用":
+            blocker = row(
+                conn.execute(
+                    "SELECT * FROM inflight WHERE target=? AND state='进行中' AND occ_ledger<>'廊' ORDER BY id LIMIT 1",
+                    (target,),
+                ).fetchone()
+            )
+            if blocker:
+                conn.execute(
+                    "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                    (
+                        sess["device_id"],
+                        "半投拦截",
+                        f"占用听法拦截;听法=在途占用;目标{target};占用源=inflight#{blocker['id']}",
+                        now(),
+                    ),
+                )
+                return {
+                    "结果": "占用听法拦截",
+                    "说明": f"在途占用听法：目标{target}已被在途{blocker['id']}登记占用",
+                    "听法": listen,
+                    "目标": target,
+                }
+        elif listen == "廊半截占用":
+            if delivery and delivery["state"] == "半投":
+                conn.execute(
+                    "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                    (
+                        sess["device_id"],
+                        "半投拦截",
+                        f"占用听法拦截;听法=廊半截占用;目标{target};占用源=投递{did}半截",
+                        now(),
+                    ),
+                )
+                return {
+                    "结果": "占用听法拦截",
+                    "说明": f"廊半截占用听法：投递{did}已标半截，占用未释",
+                    "听法": listen,
+                    "目标": target,
+                }
+        prev = delivery["state"] if delivery else ""
+        occ = {"在途占用": "在途", "廊半截占用": "廊"}.get(listen, "")
+        if listen == "廊半截占用" and delivery and delivery["state"] == "待投":
+            conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("半投", did))
+        snap = f"ttl={pol['ttl_sec']};auto={pol['auto_fire']};void={pol['void_on_reconnect']};half={listen or '未选'}"
         cur = conn.execute(
-            "INSERT INTO inflight(session_id, kind, target, state, policy_snap, at) VALUES (?,?,?,?,?,?)",
-            (session_id, kind, target, "进行中", snap, now()),
+            "INSERT INTO inflight(session_id, kind, target, state, policy_snap, prev_state, occ_ledger, at) VALUES (?,?,?,?,?,?,?,?)",
+            (session_id, kind, target, "进行中", snap, prev, occ, now()),
         )
         hid = cur.lastrowid
         conn.execute(
             "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
-            (sess["device_id"], "半投起", f"inflight{hid}:{target}", now()),
+            (
+                sess["device_id"],
+                "半投起",
+                f"inflight{hid}:{target};听法={listen or '未选'};会话{session_id}",
+                now(),
+            ),
         )
-        return row(conn.execute("SELECT * FROM inflight WHERE id=?", (hid,)).fetchone())
+        return {
+            "结果": "已起",
+            "半投": row(conn.execute("SELECT * FROM inflight WHERE id=?", (hid,)).fetchone()),
+            "听法": listen or "未选",
+            "目标": target,
+        }
 
 
 def half_finish(inflight_id: int, success: bool = True) -> dict:
+    """半投收口。
+
+    成功：目标投递行收口为已投并落收条；同目标另一趟已先收口时，本趟的重叠成功
+    也要各落各的收条，成功身份才能对在途与收条两边核清。
+    失败：只退本趟起手时登记的廊态脚印（prev_state），不把别的在途趟的占用
+    一起带走，也绝不去动已投/作废的终态行。
+    """
     with db() as conn:
         inf = row(conn.execute("SELECT * FROM inflight WHERE id=?", (inflight_id,)).fetchone())
         if not inf:
@@ -368,29 +474,59 @@ def half_finish(inflight_id: int, success: bool = True) -> dict:
         if inf["state"] != "进行中":
             return {"结果": "不可收", "半投": inf}
         sess = row(conn.execute("SELECT * FROM sessions WHERE id=?", (inf["session_id"],)).fetchone())
+        device_id = sess["device_id"] if sess else 1
+        did, delivery = _delivery_of_target(conn, inf["target"])
         new_state = "完成" if success else "失败回退"
         conn.execute("UPDATE inflight SET state=? WHERE id=?", (new_state, inflight_id))
-        if inf["target"].startswith("delivery:"):
-            did = int(inf["target"].split(":")[1])
-            if success:
-                conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("已投", did))
-                d = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone())
-                if d:
-                    conn.execute("UPDATE wills SET state=? WHERE id=?", ("已投", d["will_id"]))
-                    conn.execute(
+        receipt_row = None
+        note = ""
+        if success:
+            if delivery:
+                if delivery["state"] in ("待投", "半投"):
+                    conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("已投", did))
+                    conn.execute("UPDATE wills SET state=? WHERE id=?", ("已投", delivery["will_id"]))
+                    cur = conn.execute(
                         "INSERT INTO receipts(delivery_id, code, detail, at) VALUES (?,?,?,?)",
-                        (did, "OK", "半投收口", now()),
+                        (did, "OK", f"半投收口 inflight{inflight_id}:{inf['target']}", now()),
+                    )
+                elif delivery["state"] == "已投":
+                    cur = conn.execute(
+                        "INSERT INTO receipts(delivery_id, code, detail, at) VALUES (?,?,?,?)",
+                        (did, "OK", f"半投收口 inflight{inflight_id}:{inf['target']};重叠成功", now()),
+                    )
+                else:
+                    cur = None
+                    note = f"目标已{delivery['state']}，未落收条"
+                if cur:
+                    receipt_row = row(
+                        conn.execute("SELECT * FROM receipts WHERE id=?", (cur.lastrowid,)).fetchone()
                     )
             else:
-                conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("待投", did))
+                note = "目标无投递行"
+            detail = f"inflight{inflight_id}:{inf['target']}:完成"
+            if receipt_row:
+                detail += f";收条{receipt_row['id']}"
+            if note:
+                detail += f";{note}"
+        else:
+            detail = f"inflight{inflight_id}:{inf['target']}:失败回退"
+            if delivery and delivery["state"] == "半投" and inf.get("occ_ledger") == "廊":
+                prev = inf.get("prev_state") if inf.get("prev_state") in ("待投", "半投") else "待投"
+                conn.execute("UPDATE deliveries SET state=? WHERE id=?", (prev, did))
+                detail += f";廊态退回{prev}"
         conn.execute(
             "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
-            (sess["device_id"] if sess else 1, "半投收", f"inflight{inflight_id}:{new_state}", now()),
+            (device_id, "半投收", detail, now()),
         )
-        return {
+        out = {
             "结果": new_state,
             "半投": row(conn.execute("SELECT * FROM inflight WHERE id=?", (inflight_id,)).fetchone()),
         }
+        if receipt_row:
+            out["收条"] = receipt_row
+        if note:
+            out["说明"] = note
+        return out
 
 
 def list_events(device_id: int | None = None) -> list[dict]:
@@ -422,6 +558,14 @@ def get_verify(device_id: int = 1) -> dict:
             "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=? AND state IN ('待投','半投')",
             (device_id,),
         ).fetchone()["c"]
+        half_run = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM inflight i
+            JOIN sessions s ON s.id = i.session_id
+            WHERE s.device_id=? AND i.state='进行中'
+            """,
+            (device_id,),
+        ).fetchone()["c"]
         receipts = conn.execute(
             """
             SELECT COUNT(*) AS c FROM receipts r
@@ -430,8 +574,15 @@ def get_verify(device_id: int = 1) -> dict:
             """,
             (device_id,),
         ).fetchone()["c"]
-        measured = f"在线{online}/在途{pending}/收条{receipts}"
-        return {"投影列表": proj, "实测": measured, "在线": online, "在途": pending, "收条数": receipts}
+        measured = f"在线{online}/在途{pending}/在途趟{half_run}/收条{receipts}"
+        return {
+            "投影列表": proj,
+            "实测": measured,
+            "在线": online,
+            "在途": pending,
+            "在途趟": half_run,
+            "收条数": receipts,
+        }
 
 
 def set_verify(device_id: int, kind: str, projection: str) -> dict:

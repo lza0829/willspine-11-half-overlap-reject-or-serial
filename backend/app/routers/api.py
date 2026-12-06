@@ -43,11 +43,13 @@ class PolicyIn(BaseModel):
     自动投递: str | None = None
     重连作废: str | None = None
     冻结: str | None = None
+    半投占用听法: str | None = None
 
 
 class HalfStartIn(BaseModel):
     会话ID: int
     种类: str = "投递"
+    目标: str | None = None
 
 
 class HalfFinishIn(BaseModel):
@@ -133,6 +135,7 @@ def policy_set(body: PolicyIn):
         auto_fire=body.自动投递,
         void_on_reconnect=body.重连作废,
         freeze=body.冻结,
+        half_occupy_listen=body.半投占用听法,
     )
 
 
@@ -143,7 +146,7 @@ def half_list(端ID: int | None = None):
 
 @router.post("/半投途/起")
 def half_start(body: HalfStartIn):
-    return S.half_start(body.会话ID, body.种类)
+    return S.half_start(body.会话ID, body.种类, body.目标)
 
 
 @router.post("/半投途/收")
